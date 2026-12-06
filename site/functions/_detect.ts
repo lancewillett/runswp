@@ -32,6 +32,8 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 const USER_AGENT =
   "Mozilla/5.0 (compatible; RunsWP/1.0; +https://runswp.com)";
+// Some origins reject any "Mozilla" agent that isn't a real browser (polksports.com answers 520).
+const PLAIN_USER_AGENT = "RunsWP/1.0 (+https://runswp.com)";
 const PAGE_TIMEOUT_MS = 8000;
 const PROBE_TIMEOUT_MS = 5000;
 const PAGE_BYTES = 1_500_000;
@@ -100,20 +102,22 @@ async function readCapped(res: Response, cap: number): Promise<string> {
   return new TextDecoder().decode(bytes);
 }
 
+const UNREACHABLE = "Couldn't reach that site.";
+
 function describeFetchError(err: unknown): string {
   const name = (err as { name?: string })?.name;
   if (name === "TimeoutError" || name === "AbortError") return "The site took too long to answer.";
-  return "Couldn't reach that site.";
+  return UNREACHABLE;
 }
 
-async function fetchPage(start: URL, fetchImpl: FetchLike) {
+async function fetchPage(start: URL, fetchImpl: FetchLike, userAgent = USER_AGENT) {
   let current = start;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     let res: Response;
     try {
       res = await fetchImpl(current.href, {
         redirect: "manual",
-        headers: { "user-agent": USER_AGENT, accept: "text/html,*/*;q=0.8" },
+        headers: { "user-agent": userAgent, accept: "text/html,*/*;q=0.8" },
         signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
       });
     } catch (err) {
@@ -179,6 +183,7 @@ const assetHost = (name: string, host: string): Fingerprint => ({
 });
 
 const CMS_FINGERPRINTS: Fingerprint[] = [
+  { name: "Spacefast", test: (h) => when(h.has("x-spacefast-runtime"), "The response has Spacefast's x-spacefast-runtime header.") },
   {
     name: "Adobe Experience Manager",
     test: (_h, html, headerText) =>
@@ -418,7 +423,9 @@ export function analyze(headers: Headers, html: string, host = "") {
     add("Block editor markup", "The page uses wp-block CSS classes from the block editor.", "weak");
   }
 
-  if (!platform && evidence.some((e) => e.signal === "WordPress.com headers")) platform = "WordPress.com";
+  if (evidence.some((e) => e.signal === "WordPress.com headers")) {
+    platform = /wordpress vip/i.test(poweredBy) ? "WordPress VIP" : "WordPress.com";
+  }
 
   const headerText = [...headers].map(([k, v]) => `${k}: ${v}`).join("\n").toLowerCase();
   if (!otherCms) {
@@ -445,7 +452,21 @@ export function decide(evidence: Evidence[]): Verdict {
 
 export async function check(raw: string, fetchImpl: FetchLike = fetch): Promise<CheckResult> {
   const start = normalizeUrl(raw);
-  const { res, finalUrl, body } = await fetchPage(start, fetchImpl);
+  let page: Awaited<ReturnType<typeof fetchPage>>;
+  try {
+    page = await fetchPage(start, fetchImpl);
+  } catch (err) {
+    // initialcharge.net drops the connection for the Mozilla agent and answers the plain one.
+    if (!(err instanceof FetchError) || err.message !== UNREACHABLE) throw err;
+    page = await fetchPage(start, fetchImpl, PLAIN_USER_AGENT).catch(() => {
+      throw err;
+    });
+  }
+  if (!page.res.ok) {
+    const retry = await fetchPage(start, fetchImpl, PLAIN_USER_AGENT).catch(() => undefined);
+    if (retry?.res.ok) page = retry;
+  }
+  const { res, finalUrl, body } = page;
   const { evidence, platform, otherCms, clue, framework, hosting: headerHosting, theme } = analyze(res.headers, body, finalUrl.hostname);
   const hosting = headerHosting ?? ((await behindCloudflare(finalUrl.hostname, fetchImpl)) ? "Cloudflare" : undefined);
 
