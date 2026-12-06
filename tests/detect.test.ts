@@ -4,16 +4,16 @@ import { analyze, check, decide, FetchError, isCloudflareIp, normalizeUrl, Input
 import { GET as checkRoute } from "../site/functions/api/check.ts";
 import { GET as pageRoute } from "../site/functions/index.ts";
 
-type Reply = Response | Error | ((url: string) => Response);
+type Reply = Response | Error | ((url: string, init?: RequestInit) => Response);
 
 // Fake fetch: exact-URL replies, 404 for anything else. Records every URL requested.
 function fakeFetch(replies: Record<string, Reply>) {
   const requested: string[] = [];
-  const impl = async (url: string) => {
+  const impl = async (url: string, init?: RequestInit) => {
     requested.push(url);
     const reply = replies[url];
     if (reply instanceof Error) throw reply;
-    if (typeof reply === "function") return reply(url);
+    if (typeof reply === "function") return reply(url, init);
     return reply ?? new Response("not found", { status: 404 });
   };
   return { impl, requested };
@@ -55,6 +55,14 @@ test("analyze reports WordPress.com and the theme from x-hacker plus theme path"
   assert.equal(wpcom.platform, "WordPress.com");
   assert.equal(wpcom.theme, "twentytwentyfive");
   assert.equal(decide(wpcom.evidence), "yes");
+});
+
+test("analyze names WordPress VIP from its headers ahead of the generator version", () => {
+  const vip = analyze(
+    new Headers({ "x-hacker": "viphacker", "x-powered-by": "WordPress VIP <https://wpvip.com>" }),
+    '<meta name="generator" content="WordPress 7.1.5">',
+  );
+  assert.equal(vip.platform, "WordPress VIP");
 });
 
 test("analyze names a generator-tagged CMS and says no", () => {
@@ -173,6 +181,28 @@ test("check says unsure with a bot-protection reason when the site answers 403 w
   const result = await check("blocked.example.com", impl);
   assert.equal(result.verdict, "unsure");
   assert.equal(result.reason, "The site blocked the check with bot protection.");
+});
+
+test("check retries with a plain user agent when the site rejects or drops the Mozilla one", async () => {
+  const wordpress = html('<meta name="generator" content="WordPress 7.1.5"><script src="/wp-includes/a.js"></script>');
+  const mozilla = (init?: RequestInit) => /^Mozilla/.test(new Headers(init?.headers).get("user-agent") ?? "");
+  for (const rejection of [() => new Response("origin error", { status: 520 }), () => { throw new TypeError("fetch failed"); }]) {
+    const { impl } = fakeFetch({
+      "https://picky.example.com/": (_url, init) => (mozilla(init) ? rejection() : wordpress.clone()),
+    });
+    const result = await check("picky.example.com", impl);
+    assert.equal(result.status, 200);
+    assert.equal(result.verdict, "yes");
+  }
+});
+
+test("check says no and names Spacefast when a Spacefast site shows one weak WordPress signal", async () => {
+  const { impl } = fakeFetch({
+    "https://sf.example.com/": html('<img src="/wp-content/x.png">', { headers: { "x-spacefast-runtime": "1" } }),
+  });
+  const result = await check("sf.example.com", impl);
+  assert.equal(result.verdict, "no");
+  assert.equal(result.otherCms, "Spacefast");
 });
 
 test("check labels hosting Cloudflare when the host resolves to a Cloudflare IP", async () => {
